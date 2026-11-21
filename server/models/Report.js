@@ -156,8 +156,8 @@ const reportSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Index for efficient querying
-reportSchema.index({ invoiceNumber: 1 });
+// Index for efficient querying. invoiceNumber is already indexed (and unique)
+// via the field definition; declaring it again conflicts on the index name.
 reportSchema.index({ financialYear: 1, sequenceNumber: 1 });
 reportSchema.index({ status: 1 });
 reportSchema.index({ 'partyDetails.name': 1 });
