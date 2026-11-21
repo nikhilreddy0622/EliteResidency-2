@@ -7,6 +7,34 @@ const fmtDate = (value) => new Intl.DateTimeFormat('en-GB', { day: '2-digit', mo
 
 const taxRate = (report) => Number(((Number(report.cgstRate || 0) + Number(report.sgstRate || 0) + Number(report.igstRate || 0)) / 100).toFixed(4));
 
+const unique = (values) => [...new Set(values.map((value) => String(value ?? '').trim()).filter(Boolean))];
+
+// The GST sales register has exactly one row per invoice (document). An invoice
+// with several line items is combined into a single row; writing one row per
+// item repeated the same Document Number on consecutive rows.
+function buildInvoiceRow(report) {
+  const items = report.lineItems || [];
+  const rate = taxRate(report);
+  const b2b = Boolean(report.partyDetails?.gstin);
+  const single = items.length === 1 ? items[0] : null;
+  const taxable = Number(items.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2));
+  const cgst = Number((taxable * rate / 2).toFixed(2));
+  const sgst = Number((taxable * rate / 2).toFixed(2));
+  const igst = report.igstRate ? Number((taxable * Number(report.igstRate) / 100).toFixed(2)) : 0;
+  const description = unique(items.map((item) => item.description)).join(', ');
+  const hsn = single
+    ? (single.exportHsnCode !== undefined ? single.exportHsnCode : (single.hsnCode || ''))
+    : unique(items.map((item) => item.hsnCode)).join(', ');
+  const units = unique(items.map((item) => item.uom || 'OTH'));
+  const quantity = single
+    ? (single.exportQuantity !== undefined ? single.exportQuantity : (single.quantity ?? ''))
+    : (units.length === 1 ? Number(items.reduce((sum, item) => sum + Number(item.quantity || 0), 0).toFixed(3)) : '');
+  // Use calculated values instead of formula-only cells. Excel-compatible
+  // viewers do not consistently recalculate a downloaded workbook, which
+  // otherwise leaves CGST, SGST and document total visibly blank.
+  return [b2b ? 'B2B' : 'B2C', fmtDate(report.invoiceDate), report.invoiceNumber, report.partyDetails?.name || '', report.partyDetails?.gstin || '', (report.partyDetails?.state || 'TELANGANA').toUpperCase(), 'S', description, hsn, quantity, units.length === 1 ? units[0] : 'OTH', taxable, rate, cgst, sgst, report.igstRate ? igst : '', Number((taxable + cgst + sgst + igst).toFixed(2)), report.notes?.includes('Cancelled') ? 'Cancelled' : ''];
+}
+
 async function buildGstSalesWorkbook(reports, { month }) {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'BHARATH ELITE ENTERPRISES';
@@ -37,19 +65,10 @@ async function buildGstSalesWorkbook(reports, { month }) {
     cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
     cell.border = { left: thinBorder, right: thinBorder, top: thinBorder, bottom: thinBorder };
   });
+  const rows = reports.map((report) => ({ report, values: buildInvoiceRow(report) }));
   let rowIndex = 4;
-  reports.forEach((report) => (report.lineItems || []).forEach((item) => {
+  rows.forEach(({ report, values }) => {
     const row = sheet.getRow(rowIndex);
-    const rate = taxRate(report);
-    const b2b = Boolean(report.partyDetails?.gstin);
-    const taxable = Number(item.amount || 0);
-    const cgst = Number((taxable * rate / 2).toFixed(2));
-    const sgst = Number((taxable * rate / 2).toFixed(2));
-    const igst = report.igstRate ? Number((taxable * Number(report.igstRate) / 100).toFixed(2)) : 0;
-    // Use calculated values instead of formula-only cells. Excel-compatible
-    // viewers do not consistently recalculate a downloaded workbook, which
-    // otherwise leaves CGST, SGST and document total visibly blank.
-    const values = [b2b ? 'B2B' : 'B2C', fmtDate(report.invoiceDate), report.invoiceNumber, report.partyDetails?.name || '', report.partyDetails?.gstin || '', (report.partyDetails?.state || 'TELANGANA').toUpperCase(), 'S', item.description || '', item.exportHsnCode !== undefined ? item.exportHsnCode : (item.hsnCode || ''), item.exportQuantity !== undefined ? item.exportQuantity : (item.quantity ?? ''), item.uom || 'OTH', taxable, rate, cgst, sgst, report.igstRate ? igst : '', Number((taxable + cgst + sgst + igst).toFixed(2)), report.notes?.includes('Cancelled') ? 'Cancelled' : ''];
     values.forEach((value, column) => { const cell = row.getCell(column + 1); cell.value = value; cell.font = { name: 'Times New Roman', size: 14 }; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; cell.border = { left: thinBorder, right: thinBorder, top: thinBorder, bottom: thinBorder }; });
     row.getCell(12).numFmt = '0.00'; row.getCell(13).numFmt = '0%'; [14, 15, 16, 17].forEach((column) => { row.getCell(column).numFmt = '0.00'; });
     if (report.notes?.includes('Cancelled')) {
@@ -57,10 +76,15 @@ async function buildGstSalesWorkbook(reports, { month }) {
     }
     row.height = 25.5;
     rowIndex += 1;
-  }));
+  });
   const total = sheet.getRow(rowIndex);
   total.getCell(11).value = 'TOTAL';
-  [12, 13, 14, 15, 16, 17].forEach((column) => { const result = reports.reduce((sum, report) => sum + (report.lineItems || []).reduce((lineTotal, item) => lineTotal + (column === 12 ? Number(item.amount || 0) : column === 13 ? taxRate(report) : column === 14 ? Number((Number(item.amount || 0) * taxRate(report) / 2).toFixed(2)) : column === 15 ? Number((Number(item.amount || 0) * taxRate(report) / 2).toFixed(2)) : column === 16 ? Number((Number(item.amount || 0) * Number(report.igstRate || 0) / 100).toFixed(2)) : Number((Number(item.amount || 0) * (1 + taxRate(report))).toFixed(2))), 0), 0); total.getCell(column).value = result; total.getCell(column).numFmt = column === 13 ? '0%' : '0.00'; });
+  // Totals are the sum of the rows written above, so they always match the sheet.
+  [12, 13, 14, 15, 16, 17].forEach((column) => {
+    const result = rows.reduce((sum, { values }) => sum + (Number(values[column - 1]) || 0), 0);
+    total.getCell(column).value = column === 13 ? result : Number(result.toFixed(2));
+    total.getCell(column).numFmt = column === 13 ? '0%' : '0.00';
+  });
   for (let column = 1; column <= 18; column += 1) { const cell = total.getCell(column); cell.font = { name: 'Times New Roman', size: 14, bold: true }; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; cell.border = { left: thinBorder, right: thinBorder, top: thinBorder, bottom: thinBorder }; }
   const validation = workbook.addWorksheet('Data Validation');
   validation.addRow(['Item_Category', 'Credit Debit', 'Tax Rate']);
