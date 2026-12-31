@@ -40,6 +40,10 @@ const InvoicePaper = forwardRef(function InvoicePaper({ report }, ref) {
   const rates = [...new Set(items.map((item) => Number(item.rate)))];
   const totalQty = items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
   const isReverse = report.invoiceType === 'gst_returnable';
+  // Reverse charge: the buyer pays the tax, so no tax lines are printed. An
+  // invoice issued earlier with tax in its total still prints as issued.
+  const taxTotal = Number(report.cgstAmount || 0) + Number(report.sgstAmount || 0) + Number(report.igstAmount || 0);
+  const showTax = !isReverse || taxTotal > 0;
   const taxCell = (amount) => (Number(amount) > 0 ? `Rs. ${money(amount)}` : 'NILL');
 
   return (
@@ -134,9 +138,11 @@ const InvoicePaper = forwardRef(function InvoicePaper({ report }, ref) {
           </div>
           <div className="inv-tax-sum">
             <div><span>TOTAL AMOUNT =</span><span>Rs. {money(report.totalAmount)}</span></div>
+            {showTax && <>
             <div><span>ADD CGST : {report.cgstRate}%</span><span>{taxCell(report.cgstAmount)}</span></div>
             <div><span>ADD SGST : {report.sgstRate}%</span><span>{taxCell(report.sgstAmount)}</span></div>
             <div><span>ADD IGST : {report.igstRate > 0 ? `${report.igstRate}%` : ''}</span><span>{taxCell(report.igstAmount)}</span></div>
+            </>}
             <div><span>TOTAL</span><span>Rs. {wholeRupees(report.grandTotal)}</span></div>
           </div>
         </div>

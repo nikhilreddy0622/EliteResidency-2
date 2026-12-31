@@ -67,8 +67,9 @@
 .inv-tax { display: grid; grid-template-columns: 50% 50%; border-left: 1px solid #000; border-right: 1px solid #000; }
 .inv-tax-note { display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; }
 .inv-tax-note.is-reverse { color: #d60000 !important; font-size: 16px !important; font-weight: 800; }
-.inv-tax-sum > div { display: grid; grid-template-columns: 60% 40%; border-bottom: 1px solid #000; min-height: 24px; align-items: center; }
-.inv-tax-sum > div > span { padding: 3px 8px; }
+.inv-tax-sum { display: flex; flex-direction: column; }
+.inv-tax-sum > div { flex: 1 0 auto; display: grid; grid-template-columns: 60% 40%; border-bottom: 1px solid #000; min-height: 24px; align-items: center; }
+.inv-tax-sum > div > span { padding: 3px 8px; align-self: stretch; align-content: center; }
 .inv-tax-sum > div > span:first-child { border-right: 1px solid #000; border-left: 1px solid #000; }
 .inv-tax-sum > div > span:last-child { text-align: right; border-right: 0; }
 

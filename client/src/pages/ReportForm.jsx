@@ -37,6 +37,7 @@ const initialPartyDetails = {
   phone: ''
 };
 
+// Starting rates for each invoice type; they can be changed on the form.
 const TAX_RATES = {
   gst: { cgstRate: 9, sgstRate: 9, igstRate: 0 },
   gst_returnable: { cgstRate: 2.5, sgstRate: 2.5, igstRate: 0 },
@@ -44,6 +45,7 @@ const TAX_RATES = {
 };
 
 const round2 = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+const displayDay = (day) => day.split('-').reverse().join('-');
 const localDateString = (date = new Date()) => {
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
@@ -53,15 +55,21 @@ const localDateString = (date = new Date()) => {
 // the line items and invoice type on each render (same rounding as the server),
 // so GST can never be left out of the total by a stale state update.
 const computeTotals = (data) => {
-  const rates = TAX_RATES[data.invoiceType] || TAX_RATES.gst;
+  const rates = {
+    cgstRate: Number(data.cgstRate) || 0,
+    sgstRate: Number(data.sgstRate) || 0,
+    igstRate: Number(data.igstRate) || 0
+  };
+  // Under reverse charge the buyer pays the tax, so none is added to the total.
+  const taxOf = (rate) => (data.invoiceType === 'gst_returnable' ? 0 : round2((totalAmount * rate) / 100));
   const lineItems = data.lineItems.map((item) => ({
     ...item,
     amount: round2((parseFloat(item.quantity) || 0) * (parseFloat(item.rate) || 0))
   }));
   const totalAmount = round2(lineItems.reduce((sum, item) => sum + item.amount, 0));
-  const cgstAmount = round2((totalAmount * rates.cgstRate) / 100);
-  const sgstAmount = round2((totalAmount * rates.sgstRate) / 100);
-  const igstAmount = round2((totalAmount * rates.igstRate) / 100);
+  const cgstAmount = taxOf(rates.cgstRate);
+  const sgstAmount = taxOf(rates.sgstRate);
+  const igstAmount = taxOf(rates.igstRate);
   const grandTotal = round2(totalAmount + cgstAmount + sgstAmount + igstAmount);
   return { ...rates, lineItems, totalAmount, cgstAmount, sgstAmount, igstAmount, grandTotal, amountInWords: amountInWords(grandTotal) };
 };
@@ -89,6 +97,7 @@ export default function ReportForm() {
   const [formData, setFormData] = useState({
     invoiceDate: localDateString(),
     invoiceType: 'gst',
+    ...TAX_RATES.gst,
     poNumber: '',
     vehicleNo: '',
     status: 'draft',
@@ -100,13 +109,28 @@ export default function ReportForm() {
     notes: ''
   });
 
+  const [dateWindow, setDateWindow] = useState(null);
+  const [savedDate, setSavedDate] = useState(null);
+
   const totals = computeTotals(formData);
+  const isReverse = formData.invoiceType === 'gst_returnable';
 
   useEffect(() => {
     if (isEdit) {
       fetchReport();
     }
   }, [id, user?.role]);
+
+  // Dates allowed for this invoice number, given the invoices around it.
+  useEffect(() => {
+    let active = true;
+    reportAPI.getDateWindow(id).then(({ data }) => {
+      if (!active) return;
+      setDateWindow(data.data);
+      if (!id) setFormData((prev) => (prev.invoiceDate === localDateString() ? { ...prev, invoiceDate: data.data.max } : prev));
+    }).catch(() => { /* the server still checks the date when saving */ });
+    return () => { active = false; };
+  }, [id]);
 
   useEffect(() => {
     customerAPI.getAll().then(({ data }) => setCustomers(data.data)).catch(() => {
@@ -136,10 +160,13 @@ export default function ReportForm() {
       };
       fetchedData.partyDetails = { ...initialPartyDetails, ...(fetchedData.partyDetails || {}) };
       fetchedData.invoiceType = fetchedData.invoiceType || 'gst';
+      const defaults = TAX_RATES[fetchedData.invoiceType] || TAX_RATES.gst;
+      Object.keys(defaults).forEach((field) => { fetchedData[field] = fetchedData[field] ?? defaults[field]; });
       
       // Format date for input
       if (fetchedData.invoiceDate) {
         fetchedData.invoiceDate = localDateString(new Date(fetchedData.invoiceDate));
+        setSavedDate(fetchedData.invoiceDate);
       }
 
       setFormData(fetchedData);
@@ -276,7 +303,7 @@ export default function ReportForm() {
   };
 
   const handleInvoiceTypeChange = (invoiceType) => {
-    setFormData((prev) => ({ ...prev, invoiceType }));
+    setFormData((prev) => ({ ...prev, invoiceType, ...TAX_RATES[invoiceType] }));
   };
 
   const addLineItem = () => {
@@ -295,11 +322,37 @@ export default function ReportForm() {
       : { ...prev, lineItems: prev.lineItems.filter((_, i) => i !== index) }));
   };
 
+  // An unchanged date is always accepted, so older invoices stay editable.
+  const invoiceDay = formData.invoiceDate;
+  const dateError = (() => {
+    if (!dateWindow || !invoiceDay || invoiceDay === savedDate) return '';
+    const { min, max, previous, next } = dateWindow;
+    if (min && invoiceDay < min) return `Date cannot be before ${displayDay(min)}${previous?.date === min ? ` (invoice ${previous.invoiceNumber})` : ''}`;
+    if (invoiceDay > max) return `Date cannot be after ${displayDay(max)}${next?.date === max ? ` (invoice ${next.invoiceNumber})` : ''}`;
+    return '';
+  })();
+
+  const dateHint = (() => {
+    if (!dateWindow) return '';
+    const { min, max, previous, next } = dateWindow;
+    if (min && min > max) return 'The invoices before and after this one are out of date order, so this date cannot be changed until they are corrected.';
+    const from = min ? `from ${displayDay(min)}${previous?.date === min ? ` (invoice ${previous.invoiceNumber})` : ''} ` : '';
+    return `Allowed: ${from}up to ${displayDay(max)}${next?.date === max ? ` (invoice ${next.invoiceNumber})` : ''}. Dates must follow the invoice number order.`;
+  })();
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     const hasInvalidItem = formData.lineItems.some((item) => !item.description.trim() || Number(item.quantity) <= 0 || Number(item.rate) < 0);
     if (hasInvalidItem) {
       toast.error('Add a description, quantity, and valid rate for every line item.');
+      return;
+    }
+    if (totals.igstRate > 0 && (totals.cgstRate > 0 || totals.sgstRate > 0)) {
+      toast.error('Use either CGST and SGST, or IGST. Set the other to 0.');
+      return;
+    }
+    if (dateError) {
+      toast.error(dateError);
       return;
     }
     setLoading(true);
@@ -394,19 +447,20 @@ export default function ReportForm() {
                 className="form-input"
                 value={formData.invoiceDate}
                 onChange={(e) => handleChange(null, 'invoiceDate', e.target.value)}
-                readOnly={user?.role === 'logger'}
                 required
               />
-              {user?.role === 'logger' && <small className="form-hint">Invoice dates are managed by an admin.</small>}
+              {dateError
+                ? <small className="form-hint" role="alert" style={{ color: 'var(--accent-danger)' }}>{dateError}</small>
+                : dateHint && <small className="form-hint">{dateHint}</small>}
             </div>
             <div className="form-group">
               <label className="form-label">Invoice Type</label>
               <select className="form-select" value={formData.invoiceType} onChange={(e) => handleInvoiceTypeChange(e.target.value)}>
                 <option value="gst">GST Invoice — CGST 9% + SGST 9%</option>
-                <option value="gst_returnable">GST Invoice — Tax Returnable (2.5% + 2.5%)</option>
+                <option value="gst_returnable">GST Invoice — Reverse Charge (tax not added)</option>
                 <option value="non_gst">Non-GST Invoice — CGST 2.5% + SGST 2.5%</option>
               </select>
-              <small className="form-hint">{formData.invoiceType === 'gst_returnable' ? 'GST is added to the total; the invoice also prints the reverse-charge notice.' : 'GST is calculated from the selected template and added to the total.'}</small>
+              <small className="form-hint">{formData.invoiceType === 'gst_returnable' ? 'Tax is not added or printed. The invoice shows the reverse-charge notice.' : 'GST is added to the total. You can change the rates under Tax Settings.'}</small>
             </div>
             <div className="form-group">
               <label className="form-label">PO Number (Optional)</label>
@@ -692,7 +746,9 @@ export default function ReportForm() {
               </h3>
             </div>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '20px' }}>
-              Tax rates are selected automatically from the invoice template.
+              {isReverse
+                ? 'Reverse charge: these rates are kept for GST filing only. They are not added to the total or printed.'
+                : 'Rates start from the invoice type and can be changed. For a customer in another state, set CGST and SGST to 0 and enter IGST.'}
             </p>
             <div className="form-row">
               <div className="form-group">
@@ -700,8 +756,13 @@ export default function ReportForm() {
                 <input
                   type="number"
                   className="form-input"
-                  value={totals.cgstRate}
-                  readOnly
+                  aria-label="CGST rate"
+                  value={formData.cgstRate}
+                  onChange={(e) => handleChange(null, 'cgstRate', e.target.value)}
+                  min="0"
+                  max="50"
+                  step="any"
+                  required
                 />
               </div>
               <div className="form-group">
@@ -709,8 +770,13 @@ export default function ReportForm() {
                 <input
                   type="number"
                   className="form-input"
-                  value={totals.sgstRate}
-                  readOnly
+                  aria-label="SGST rate"
+                  value={formData.sgstRate}
+                  onChange={(e) => handleChange(null, 'sgstRate', e.target.value)}
+                  min="0"
+                  max="50"
+                  step="any"
+                  required
                 />
               </div>
             </div>
@@ -719,8 +785,13 @@ export default function ReportForm() {
               <input
                 type="number"
                 className="form-input"
-                value={totals.igstRate}
-                readOnly
+                aria-label="IGST rate"
+                value={formData.igstRate}
+                onChange={(e) => handleChange(null, 'igstRate', e.target.value)}
+                min="0"
+                max="50"
+                step="any"
+                required
               />
             </div>
           </div>

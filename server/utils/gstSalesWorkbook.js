@@ -1,9 +1,9 @@
 const ExcelJS = require('exceljs');
+const { dayKey } = require('./invoiceDates');
 
 const thinBorder = { style: 'thin', color: { argb: 'FF000000' } };
 const monthLabel = (date) => new Intl.DateTimeFormat('en-IN', { month: 'long', year: '2-digit', timeZone: 'UTC' }).format(date).toUpperCase().replace(' ', '- ');
-const toDate = (value) => new Date(value);
-const fmtDate = (value) => new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC' }).format(toDate(value)).replaceAll('/', '.');
+const fmtDate = (value) => dayKey(value).split('-').reverse().join('.');
 
 const taxRate = (report) => Number(((Number(report.cgstRate || 0) + Number(report.sgstRate || 0) + Number(report.igstRate || 0)) / 100).toFixed(4));
 
@@ -18,9 +18,14 @@ function buildInvoiceRow(report) {
   const b2b = Boolean(report.partyDetails?.gstin);
   const single = items.length === 1 ? items[0] : null;
   const taxable = Number(items.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2));
-  const cgst = Number((taxable * rate / 2).toFixed(2));
-  const sgst = Number((taxable * rate / 2).toFixed(2));
-  const igst = report.igstRate ? Number((taxable * Number(report.igstRate) / 100).toFixed(2)) : 0;
+  // Reverse charge: the rate is listed but no tax is charged. Invoices locked
+  // before that rule still carry tax and are exported as they were issued.
+  const storedTax = Number(report.cgstAmount || 0) + Number(report.sgstAmount || 0) + Number(report.igstAmount || 0);
+  const untaxed = report.invoiceType === 'gst_returnable' && !(report.isLocked && storedTax > 0);
+  const taxOf = (percent) => (untaxed ? 0 : Number((taxable * Number(percent || 0) / 100).toFixed(2)));
+  const cgst = taxOf(report.cgstRate);
+  const sgst = taxOf(report.sgstRate);
+  const igst = taxOf(report.igstRate);
   const description = unique(items.map((item) => item.description)).join(', ');
   const hsn = single
     ? (single.exportHsnCode !== undefined ? single.exportHsnCode : (single.hsnCode || ''))

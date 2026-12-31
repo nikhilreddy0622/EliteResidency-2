@@ -6,38 +6,53 @@ const Counter = require('../models/Counter');
 const Customer = require('../models/Customer');
 const { amountInWords } = require('../utils/amountInWords');
 const { buildGstSalesWorkbook } = require('../utils/gstSalesWorkbook');
-const { buildEInvoice } = require('../utils/eInvoice');
+const { buildEInvoice, findEInvoiceProblems } = require('../utils/eInvoice');
+const { dayKey, today, parseDay, toStoredDate, financialYearOf, getDateWindow, assertDateInWindow, badRequest } = require('../utils/invoiceDates');
 const { protect, authorize } = require('../middleware/auth');
 
 const router = express.Router();
 
-const taxConfiguration = {
-  gst: { cgstRate: 9, sgstRate: 9, taxReturnable: false },
-  gst_returnable: { cgstRate: 2.5, sgstRate: 2.5, taxReturnable: true },
-  non_gst: { cgstRate: 2.5, sgstRate: 2.5, taxReturnable: false }
+// Starting tax rates for each template. Users can change them per invoice.
+const defaultTaxRates = {
+  gst: { cgstRate: 9, sgstRate: 9, igstRate: 0 },
+  gst_returnable: { cgstRate: 2.5, sgstRate: 2.5, igstRate: 0 },
+  non_gst: { cgstRate: 2.5, sgstRate: 2.5, igstRate: 0 }
+};
+
+const resolveTaxRates = (input, invoiceType) => {
+  const rates = {};
+  for (const [field, fallback] of Object.entries(defaultTaxRates[invoiceType])) {
+    const value = input[field];
+    const rate = value === undefined || value === null || value === '' ? fallback : Number(value);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 50) throw badRequest(`${field.slice(0, 4).toUpperCase()} rate must be between 0 and 50`);
+    rates[field] = rate;
+  }
+  if (rates.igstRate > 0 && (rates.cgstRate > 0 || rates.sgstRate > 0)) throw badRequest('Use either CGST and SGST, or IGST, not both');
+  return rates;
 };
 
 const buildCalculatedInvoice = (input) => {
   const invoiceType = input.invoiceType || 'gst';
-  const config = taxConfiguration[invoiceType];
-  if (!config) throw new Error('Invalid invoice type');
-  if (!Array.isArray(input.lineItems) || input.lineItems.length === 0) throw new Error('At least one line item is required');
+  if (!defaultTaxRates[invoiceType]) throw badRequest('Invalid invoice type');
+  const { cgstRate, sgstRate, igstRate } = resolveTaxRates(input, invoiceType);
+  if (!Array.isArray(input.lineItems) || input.lineItems.length === 0) throw badRequest('At least one line item is required');
 
   const lineItems = input.lineItems.map((item, index) => {
     const quantity = Number(item.quantity);
     const rate = Number(item.rate);
     if (!item.description?.trim() || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(rate) || rate < 0) {
-      throw new Error(`Line item ${index + 1} is invalid`);
+      throw badRequest(`Line item ${index + 1} is invalid`);
     }
     return { ...item, sno: index + 1, quantity, rate, amount: Number((quantity * rate).toFixed(2)) };
   });
   const totalAmount = Number(lineItems.reduce((sum, item) => sum + item.amount, 0).toFixed(2));
-  const cgstAmount = Number((totalAmount * config.cgstRate / 100).toFixed(2));
-  const sgstAmount = Number((totalAmount * config.sgstRate / 100).toFixed(2));
-  // GST remains part of the invoice value for every GST template, including
-  // reverse-charge/returnable templates. The template controls the notice,
-  // not whether the calculated tax is excluded from the payable total.
-  const grandTotal = Math.round((totalAmount + cgstAmount + sgstAmount) * 100) / 100;
+  // Under reverse charge the buyer pays the tax to the government directly, so
+  // the invoice keeps the rate for GST filing but charges no tax.
+  const taxOf = (rate) => (invoiceType === 'gst_returnable' ? 0 : Number((totalAmount * rate / 100).toFixed(2)));
+  const cgstAmount = taxOf(cgstRate);
+  const sgstAmount = taxOf(sgstRate);
+  const igstAmount = taxOf(igstRate);
+  const grandTotal = Math.round((totalAmount + cgstAmount + sgstAmount + igstAmount) * 100) / 100;
   const paidAmount = Math.min(Math.max(Number(input.paidAmount) || 0, 0), grandTotal);
   const balanceAmount = Number((grandTotal - paidAmount).toFixed(2));
   const paymentStatus = paidAmount === 0 ? 'pending' : balanceAmount === 0 ? 'paid' : 'partial';
@@ -47,12 +62,12 @@ const buildCalculatedInvoice = (input) => {
     invoiceType,
     lineItems,
     totalAmount,
-    cgstRate: config.cgstRate,
+    cgstRate,
     cgstAmount,
-    sgstRate: config.sgstRate,
+    sgstRate,
     sgstAmount,
-    igstRate: 0,
-    igstAmount: 0,
+    igstRate,
+    igstAmount,
     grandTotal,
     amountInWords: amountInWords(grandTotal),
     paidAmount,
@@ -64,6 +79,9 @@ const buildCalculatedInvoice = (input) => {
 // Invoices created before the GST-total correction can still be opened and
 // printed safely. Repair their derived values the first time they are viewed.
 const repairStoredTotals = async (report) => {
+  // A locked reverse-charge invoice may already have been issued with tax in its
+  // total. Never restate it just because someone opened it.
+  if (report.isLocked && report.invoiceType === 'gst_returnable') return report;
   const recalculated = buildCalculatedInvoice(report.toObject());
   const derivedFields = ['lineItems', 'totalAmount', 'cgstRate', 'cgstAmount', 'sgstRate', 'sgstAmount', 'igstRate', 'igstAmount', 'grandTotal', 'amountInWords', 'paidAmount', 'balanceAmount', 'paymentStatus'];
   const isDifferent = derivedFields.some((field) => JSON.stringify(report[field]) !== JSON.stringify(recalculated[field]));
@@ -85,18 +103,6 @@ const saveCustomerDetails = async (partyDetails, lineItems, userId) => {
     ? { gstin: details.gstin.trim().toUpperCase() }
     : { name: details.name.trim(), panNo: (details.panNo || '').trim().toUpperCase() };
   await Customer.findOneAndUpdate(key, { ...details, createdBy: userId }, { upsert: true, new: true, runValidators: true });
-};
-
-// Helper: Get financial year string (Apr-Mar)
-const getFinancialYear = (date) => {
-  const d = new Date(date);
-  const month = d.getMonth(); // 0-indexed
-  const year = d.getFullYear();
-  if (month >= 3) { // April onwards
-    return `${year}-${(year + 1).toString().slice(-2)}`;
-  } else {
-    return `${year - 1}-${year.toString().slice(-2)}`;
-  }
 };
 
 const buildReportQuery = (params, user) => {
@@ -134,7 +140,7 @@ const detectChanges = (oldData, newData, prefix = '') => {
   for (const field of fieldsToTrack) {
     const key = prefix ? `${prefix}.${field}` : field;
     // Dates arrive as 'YYYY-MM-DD' strings but are stored as Date objects.
-    const normalise = (value) => (field === 'invoiceDate' && value ? new Date(value).toISOString().slice(0, 10) : String(value ?? ''));
+    const normalise = (value) => (field === 'invoiceDate' && value ? dayKey(value) : String(value ?? ''));
     const oldVal = oldData[field];
     const newVal = newData[field];
     if (newVal !== undefined && normalise(oldVal) !== normalise(newVal)) {
@@ -297,6 +303,23 @@ router.get('/stats', protect, async (req, res) => {
   }
 });
 
+// @route   GET /api/reports/date-window
+// @desc    Dates allowed for a new invoice, or for an existing one (?id=)
+// @access  Private (admin, logger)
+router.get('/date-window', protect, authorize('admin', 'logger'), async (req, res) => {
+  try {
+    let position = {};
+    if (req.query.id) {
+      const report = await Report.findById(req.query.id).select('sequenceNumber financialYear').lean();
+      if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
+      position = report;
+    }
+    res.json({ success: true, data: { ...await getDateWindow(Report, position), today: today() } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // @route   GET /api/reports/:id
 // @desc    Get single report
 // @access  Private
@@ -306,6 +329,10 @@ router.get('/:id/e-invoice', protect, async (req, res) => {
     if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
 
     await repairStoredTotals(report);
+    const problems = findEInvoiceProblems(report);
+    if (problems.length) {
+      return res.status(400).json({ success: false, message: `The government portal would reject this e-invoice. ${problems.join('. ')}.`, problems });
+    }
     const fileName = `E-INVOICE_${String(report.invoiceNumber).replace(/[^a-zA-Z0-9._-]/g, '-')}.json`;
     res.set({
       'Content-Type': 'application/json; charset=utf-8',
@@ -344,8 +371,9 @@ router.post('/', protect, authorize('admin', 'logger'), async (req, res) => {
     const reportData = buildCalculatedInvoice(req.body);
 
     // Determine financial year
-    const invoiceDate = req.user.role === 'admin' && reportData.invoiceDate ? reportData.invoiceDate : new Date();
-    const financialYear = getFinancialYear(invoiceDate);
+    const invoiceDay = reportData.invoiceDate ? parseDay(reportData.invoiceDate) : today();
+    const invoiceDate = toStoredDate(invoiceDay);
+    const financialYear = financialYearOf(invoiceDay);
 
     // Assigning a number and inserting the invoice are committed together. A
     // failed invoice write therefore cannot consume a number or create races.
@@ -354,6 +382,9 @@ router.post('/', protect, authorize('admin', 'logger'), async (req, res) => {
     try {
       await session.withTransaction(async () => {
         const seqNum = await Counter.getNextSequence(financialYear, session);
+        // Checked after the number is reserved, so two invoices saved together
+        // cannot both be compared with the same previous invoice.
+        assertDateInWindow(invoiceDay, await getDateWindow(Report, { sequenceNumber: seqNum }, session));
         const invoiceNumber = `${seqNum}/${financialYear}`;
         [report] = await Report.create([{
           ...reportData,
@@ -388,7 +419,7 @@ router.post('/', protect, authorize('admin', 'logger'), async (req, res) => {
 
     res.status(201).json({ success: true, data: populatedReport });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(err.status || 500).json({ success: false, message: err.message });
   }
 });
 
@@ -417,13 +448,18 @@ router.put('/:id', protect, authorize('admin', 'logger'), async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only draft invoices can be edited' });
     }
 
-    // A logger may update invoice details but can never alter the invoice date,
-    // lifecycle, number, ownership, or calculated values directly.
-    const allowedLoggerFields = ['invoiceType', 'partyDetails', 'poNumber', 'vehicleNo', 'deliveryChallanNo', 'billType', 'deliveryAddress', 'hsnCode', 'lineItems', 'bankDetails', 'notes'];
+    // A logger may update invoice details, the date (within the order of invoice
+    // numbers) and tax rates, but can never alter the lifecycle, number, ownership, or calculated values directly.
+    const allowedLoggerFields = ['invoiceType', 'cgstRate', 'sgstRate', 'igstRate', 'partyDetails', 'poNumber', 'vehicleNo', 'deliveryChallanNo', 'billType', 'deliveryAddress', 'hsnCode', 'lineItems', 'bankDetails', 'notes'];
     const requestedData = req.user.role === 'logger'
       ? Object.fromEntries(allowedLoggerFields.filter((key) => req.body[key] !== undefined).map((key) => [key, req.body[key]]))
       : req.body;
-    const updatePayload = buildCalculatedInvoice({ ...report.toObject(), ...requestedData });
+    const current = report.toObject();
+    // Switching template without giving rates starts from that template's rates.
+    if (requestedData.invoiceType && requestedData.invoiceType !== report.invoiceType) {
+      ['cgstRate', 'sgstRate', 'igstRate'].forEach((field) => delete current[field]);
+    }
+    const updatePayload = buildCalculatedInvoice({ ...current, ...requestedData });
     delete updatePayload._id;
     delete updatePayload.__v;
     delete updatePayload.invoiceDate;
@@ -434,8 +470,16 @@ router.put('/:id', protect, authorize('admin', 'logger'), async (req, res) => {
     delete updatePayload.status;
     delete updatePayload.isLocked;
 
-    // Only admins may change dates; all other protected fields stay immutable.
-    if (req.user.role === 'admin' && req.body.invoiceDate) updatePayload.invoiceDate = req.body.invoiceDate;
+    // The number never changes, so the date must stay between the dates of the
+    // invoices numbered before and after it. Unchanged dates are not re-checked,
+    // which keeps older out-of-order invoices editable.
+    if (req.body.invoiceDate) {
+      const invoiceDay = parseDay(req.body.invoiceDate);
+      if (invoiceDay !== dayKey(report.invoiceDate)) {
+        assertDateInWindow(invoiceDay, await getDateWindow(Report, report));
+        updatePayload.invoiceDate = toStoredDate(invoiceDay);
+      }
+    }
 
     const changes = detectChanges(report.toObject(), updatePayload);
 
@@ -488,7 +532,7 @@ router.put('/:id', protect, authorize('admin', 'logger'), async (req, res) => {
 
     res.json({ success: true, data: updatedReport });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(err.status || 500).json({ success: false, message: err.message });
   }
 });
 

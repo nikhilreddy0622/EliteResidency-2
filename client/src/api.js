@@ -39,6 +39,7 @@ export const authAPI = {
 export const reportAPI = {
   getAll: (params) => API.get('/reports', { params }),
   getById: (id) => API.get(`/reports/${id}`),
+  getDateWindow: (id) => API.get('/reports/date-window', { params: id ? { id } : {} }),
   getStats: () => API.get('/reports/stats'),
   create: (data) => API.post('/reports', data),
   update: (id, data) => API.put(`/reports/${id}`, data),

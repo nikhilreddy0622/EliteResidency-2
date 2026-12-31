@@ -81,7 +81,10 @@ export default function ReportDetail() {
       document.body.appendChild(link); link.click(); link.remove(); window.URL.revokeObjectURL(url);
       toast.success('E-invoice JSON downloaded');
     } catch (err) {
-      toast.error('Could not generate the e-invoice JSON');
+      // The request asks for a file, so an error message also arrives as one.
+      let message = '';
+      try { message = JSON.parse(await err.response.data.text()).message; } catch { /* no readable message */ }
+      toast.error(message || 'Could not generate the e-invoice JSON', { autoClose: message ? 12000 : 5000 });
     }
   };
 
