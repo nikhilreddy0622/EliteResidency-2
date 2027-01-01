@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:match*",
-      "destination": "https://eliteresidency-2.onrender.com/api/:match*"
+      "destination": "https://asdf-eta2.onrender.com/api/:match*"
     },
     {
       "source": "/(.*)",
