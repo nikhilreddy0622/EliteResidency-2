@@ -12,6 +12,11 @@
     "seed:september": "node seed-september-reference.js",
     "reset:invoices": "node reset-invoices.js"
   },
+  "config": {
+    "mongodbMemoryServer": {
+      "disablePostinstall": "1"
+    }
+  },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "concurrently": "^8.2.2",

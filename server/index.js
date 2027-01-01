@@ -54,16 +54,33 @@ app.use((err, req, res, next) => {
   });
 });
 
-const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const startServer = async () => {
   const PORT = process.env.PORT || 5000;
-  try {
-    await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
-    await normalizeLegacyInvoices();
-    await seedCustomers();
-    console.log('✅ MongoDB connected successfully (Compass-compatible at mongodb://localhost:27017/elite-residency)');
-  } catch (err) {
-    console.warn('⚠️ Local MongoDB not found, falling back to in-memory database...');
+  // The temporary in-memory database is only for trying the app on a computer
+  // without a database. A hosted server must never use it: invoices would look
+  // saved and then vanish at the next restart.
+  const hosted = process.env.NODE_ENV === 'production' || process.env.RENDER || process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT;
+  const missing = ['MONGODB_URI', 'JWT_SECRET'].filter((name) => !process.env[name]);
+  if (hosted && missing.length) {
+    console.error(`❌ Not starting: set ${missing.join(' and ')} in the hosting environment variables.`);
+    process.exit(1);
+  }
+
+  if (process.env.MONGODB_URI) {
+    try {
+      await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
+      await normalizeLegacyInvoices();
+      await seedCustomers();
+      // Shown so a move to a new server can be checked against the real data.
+      const latest = await Report.findOne().sort({ sequenceNumber: -1 }).select('invoiceNumber').lean();
+      console.log(`✅ MongoDB connected: database "${mongoose.connection.name}", ${await Report.countDocuments()} invoices, latest ${latest?.invoiceNumber || 'none'}`);
+    } catch (err) {
+      console.error('❌ Not starting: could not use the database in MONGODB_URI.', err.message);
+      process.exit(1);
+    }
+  } else {
+    console.warn('⚠️ MONGODB_URI is not set, using a temporary in-memory database...');
+    const { MongoMemoryReplSet } = require('mongodb-memory-server');
     const mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     const mongoUri = mongoServer.getUri();
     await mongoose.connect(mongoUri);
